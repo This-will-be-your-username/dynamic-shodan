@@ -77,7 +77,7 @@ func (m *Monitor) Run(ctx context.Context) {
 		interval := m.store.Config().CheckInterval()
 		// Follow a running on-demand scan more closely so its results show
 		// up soon after Shodan finishes.
-		if m.store.Snapshot().Rescan.Pending(m.Now()) && interval > RescanPollInterval {
+		if m.store.Rescan().Pending(m.Now()) && interval > RescanPollInterval {
 			interval = RescanPollInterval
 		}
 		m.mu.Lock()
@@ -130,16 +130,17 @@ func (m *Monitor) CheckOnce(ctx context.Context, force bool) error {
 	}
 	if changed {
 		log.Printf("public IP is now %s (via %s)", ip, cfg.Hostname)
-		if h := m.store.Snapshot().History; len(h) > 1 {
-			m.Notifier.Notify(notify.EventIPChange, notify.IPChangedMessage(cfg.Hostname, h[len(h)-2], h[len(h)-1]))
-		}
+	}
+
+	snap := m.store.Snapshot() // one copy per check, reused below
+	if h := snap.History; changed && len(h) > 1 {
+		m.Notifier.Notify(notify.EventIPChange, notify.IPChangedMessage(cfg.Hostname, h[len(h)-2], h[len(h)-1]))
 	}
 
 	if cfg.ShodanAPIKey == "" {
 		return m.finish(now, errors.New("no Shodan API key configured"))
 	}
 
-	snap := m.store.Snapshot()
 	// len > 1: a real change, not the first address the app has seen.
 	if changed && cfg.RescanOnIPChange && len(snap.History) > 1 {
 		if _, err := m.requestRescan(ctx, cfg, ip, now, true); err != nil {
@@ -151,7 +152,7 @@ func (m *Monitor) CheckOnce(ctx context.Context, force bool) error {
 
 	// Fill in the credit balance whenever it isn't known yet (first run,
 	// new key, or an earlier lookup failed).
-	if m.store.Snapshot().CreditsFor(cfg.ShodanAPIKey) == nil {
+	if m.store.CreditsFor(cfg.ShodanAPIKey) == nil {
 		m.refreshCredits(ctx, cfg, now, -1)
 	}
 
@@ -246,7 +247,7 @@ func (m *Monitor) refreshCredits(ctx context.Context, cfg model.Config, now time
 	case fallback >= 0:
 		log.Printf("credits: %v (using count from scan request)", err)
 		c.Scan = fallback
-		if old := m.store.Snapshot().CreditsFor(cfg.ShodanAPIKey); old != nil {
+		if old := m.store.CreditsFor(cfg.ShodanAPIKey); old != nil {
 			c.Query, c.Plan = old.Query, old.Plan
 		}
 	default:

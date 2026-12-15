@@ -31,6 +31,10 @@ func TestObserveIPAndPersistence(t *testing.T) {
 		}
 	}
 
+	// Unchanged observations are persisted by the check's result write.
+	if _, err := s.SetCheckResult(t0.Add(4*time.Hour), nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.SaveConfig(model.Config{ShodanAPIKey: "k", Hostname: "h.example"}); err != nil {
 		t.Fatal(err)
 	}
@@ -73,5 +77,24 @@ func TestSetPeriodStart(t *testing.T) {
 	p := s.Snapshot().History[1]
 	if !p.Adjusted || !p.FirstSeen.Equal(t0.Add(5*time.Hour)) {
 		t.Fatalf("period not updated: %+v", p)
+	}
+}
+
+func TestSaveScanPrunesOldIPs(t *testing.T) {
+	s, _ := Open(t.TempDir())
+	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < maxScanIPs+5; i++ {
+		ip := "10.0.0." + string(rune('a'+i))
+		s.ObserveIP(ip, "h", t0.Add(time.Duration(i)*time.Hour))
+		if err := s.SaveScan(&model.Scan{IP: ip}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := s.Snapshot()
+	if len(snap.Scans) != maxScanIPs {
+		t.Fatalf("want %d scans kept, got %d", maxScanIPs, len(snap.Scans))
+	}
+	if cur, _ := snap.Current(); snap.Scans[cur.IP] == nil {
+		t.Fatal("current IP's scan was pruned")
 	}
 }

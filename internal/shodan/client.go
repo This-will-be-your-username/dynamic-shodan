@@ -20,6 +20,10 @@ import (
 
 const DefaultBaseURL = "https://api.shodan.io"
 
+// maxResponseBytes caps how much of a reply is read; a single-host lookup is
+// normally tens of KB.
+const maxResponseBytes = 4 << 20
+
 type Client struct {
 	BaseURL   string
 	HTTP      *http.Client
@@ -75,21 +79,20 @@ func (c *Client) do(ctx context.Context, method, path string, q, form url.Values
 		return fmt.Errorf("shodan request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return fmt.Errorf("reading shodan response: %w", err)
-	}
+	// Decode straight from the (size-capped) body instead of buffering it
+	// first, so the raw response and the decoded structs aren't both held.
+	body := io.LimitReader(resp.Body, maxResponseBytes)
 	if resp.StatusCode != http.StatusOK {
 		var e struct {
 			Error string `json:"error"`
 		}
-		_ = json.Unmarshal(body, &e)
+		_ = json.NewDecoder(io.LimitReader(body, 64<<10)).Decode(&e)
 		if e.Error == "" {
 			e.Error = http.StatusText(resp.StatusCode)
 		}
 		return &APIError{Status: resp.StatusCode, Message: e.Error}
 	}
-	if err := json.Unmarshal(body, out); err != nil {
+	if err := json.NewDecoder(body).Decode(out); err != nil {
 		return fmt.Errorf("decoding shodan response: %w", err)
 	}
 	return nil

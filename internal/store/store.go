@@ -117,8 +117,37 @@ func (s *Store) Snapshot() State {
 	return out
 }
 
+// Rescan returns a copy of the latest on-demand scan request, or nil. Cheaper
+// than Snapshot for callers that need only this.
+func (s *Store) Rescan() *model.Rescan {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.st.Rescan == nil {
+		return nil
+	}
+	r := *s.st.Rescan
+	return &r
+}
+
+// CreditsFor returns a copy of the stored credit balance if it belongs to
+// key, else nil. Cheaper than Snapshot for callers that need only this.
+func (s *Store) CreditsFor(key string) *model.Credits {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c := s.st.CreditsFor(key)
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
+}
+
 // ObserveIP records that hostname resolved to ip at time now. It extends
 // the current period if the IP is unchanged, otherwise opens a new one.
+//
+// A mere extension (the common case) is only held in memory: every check
+// ends with SetCheckResult, which writes it out, so one check costs one disk
+// write instead of two.
 func (s *Store) ObserveIP(ip, hostname string, now time.Time) (changed bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -126,18 +155,40 @@ func (s *Store) ObserveIP(ip, hostname string, now time.Time) (changed bool, err
 	if n > 0 && s.st.History[n-1].IP == ip {
 		s.st.History[n-1].LastSeen = now
 		s.st.History[n-1].Hostname = hostname
-	} else {
-		s.st.History = append(s.st.History, model.Period{IP: ip, Hostname: hostname, FirstSeen: now, LastSeen: now})
-		changed = true
+		return false, nil
 	}
-	return changed, s.saveStateLocked()
+	s.st.History = append(s.st.History, model.Period{IP: ip, Hostname: hostname, FirstSeen: now, LastSeen: now})
+	return true, s.saveStateLocked()
 }
+
+// maxScanIPs bounds how many cached scans are kept. Scans for addresses
+// outside the most recent history periods are dropped; the current IP's scan
+// is always kept.
+const maxScanIPs = 10
 
 func (s *Store) SaveScan(scan *model.Scan) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.st.Scans[scan.IP] = scan
+	s.pruneScansLocked()
 	return s.saveStateLocked()
+}
+
+// pruneScansLocked drops cached scans for IPs that aren't among the last
+// maxScanIPs distinct addresses in the history.
+func (s *Store) pruneScansLocked() {
+	if len(s.st.Scans) <= maxScanIPs {
+		return
+	}
+	keep := make(map[string]struct{}, maxScanIPs)
+	for i := len(s.st.History) - 1; i >= 0 && len(keep) < maxScanIPs; i-- {
+		keep[s.st.History[i].IP] = struct{}{}
+	}
+	for ip := range s.st.Scans {
+		if _, ok := keep[ip]; !ok {
+			delete(s.st.Scans, ip)
+		}
+	}
 }
 
 // SetRescan records the latest on-demand scan request.
@@ -210,7 +261,7 @@ func (s *Store) SetPeriodStart(idx int, start time.Time) error {
 }
 
 func (s *Store) saveStateLocked() error {
-	return writeJSON(filepath.Join(s.dir, stateFile), s.st, 0o600)
+	return writeStateJSON(filepath.Join(s.dir, stateFile), s.st, 0o600)
 }
 
 func readJSON(path string, v any) error {
@@ -235,6 +286,20 @@ func writeJSON(path string, v any, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
+	return writeFileAtomic(path, data, perm)
+}
+
+// writeStateJSON is writeJSON without indentation: state.json is rewritten
+// on every check and nobody edits it by hand, so skip the formatting cost.
+func writeStateJSON(path string, v any, perm os.FileMode) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, perm)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, perm); err != nil {
 		return fmt.Errorf("writing %s: %w", filepath.Base(path), err)
